@@ -309,6 +309,7 @@ pub use crate::strings_impl::{
     element_length_utf16_into_utf8, encode_surrogate_pair, push_codepoint_utf16, to_utf8_alloc_z,
     to_utf8_from_latin1_z, u16_lead, u16_trail,
 };
+pub(crate) use crate::strings_impl::{copy_latin1_into_str, copy_utf16_into_str};
 
 /// memmem — `highway_memmem` (HWY_DYNAMIC_DISPATCH MemMemImpl), same on all platforms.
 #[inline]
@@ -1122,6 +1123,14 @@ pub fn first_non_ascii(slice: &[u8]) -> Option<u32> {
 }
 pub(crate) use crate::strings_impl::first_non_ascii_usize;
 
+/// Splits `bytes` at its first non-ASCII byte: the ASCII prefix as text, and the rest.
+#[inline]
+pub(crate) fn split_ascii_prefix(bytes: &[u8]) -> (&str, &[u8]) {
+    let (ascii, rest) = bytes.split_at(first_non_ascii_usize(bytes).unwrap_or(bytes.len()));
+    // SAFETY: `first_non_ascii_usize` found no byte of `ascii` to be 0x80 or more.
+    (unsafe { core::str::from_utf8_unchecked(ascii) }, rest)
+}
+
 /// `bun.strings.isValidUTF8` — SIMD-validated UTF-8 check.
 /// Wraps `simdutf::validate::utf8`; the gated `unicode_draft` adds a
 /// `bun.FeatureFlags.use_simdutf` toggle + scalar fallback.
@@ -1144,8 +1153,6 @@ pub fn str_utf8(bytes: &[u8]) -> Option<&str> {
         None
     }
 }
-
-pub use index_of_newline_or_non_ascii as index_of_newline_or_non_ascii_or_ansi;
 
 /// Checks if slice[offset..] has any < 0x20 or > 127 characters
 // PERF: `#[inline]` — this is the predicate of the source-map column-tracking

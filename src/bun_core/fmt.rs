@@ -340,7 +340,7 @@ impl Display for RedactedSourceFormatter<'_> {
         let mut i: usize = 0;
         while i < self.text.len() {
             if let Some((offset, len)) = strings::starts_with_secret(&self.text[i..]) {
-                write_bytes(f, &self.text[i..][..offset])?;
+                write!(f, "{}", bstr::BStr::new(&self.text[i..][..offset]))?;
                 splat_byte_all(f, b'*', len)?;
                 i += offset + len;
                 continue;
@@ -355,7 +355,7 @@ impl Display for RedactedSourceFormatter<'_> {
             {
                 next += 1;
             }
-            write_bytes(f, &self.text[i..next])?;
+            write!(f, "{}", bstr::BStr::new(&self.text[i..next]))?;
             i = next;
         }
         Ok(())
@@ -517,12 +517,12 @@ pub fn format_utf16_type(slice_: &[u16], writer: &mut impl fmt::Write) -> fmt::R
         let mut slice = slice_;
 
         while !slice.is_empty() {
-            let result = strings::copy_utf16_into_utf8(chunk, slice);
-            if result.read == 0 || result.written == 0 {
+            let (text, read) = strings::copy_utf16_into_str(chunk, slice);
+            if read == 0 || text.is_empty() {
                 break;
             }
-            write_bytes(writer, &chunk[..result.written])?;
-            slice = &slice[result.read..];
+            writer.write_str(text)?;
+            slice = &slice[read..];
         }
         Ok(())
     })
@@ -537,19 +537,18 @@ pub(crate) fn format_utf16_type_with_path_options(
         let mut slice = slice_;
 
         while !slice.is_empty() {
-            let result = strings::copy_utf16_into_utf8(chunk, slice);
-            if result.read == 0 || result.written == 0 {
+            let (to_write, read) = strings::copy_utf16_into_str(chunk, slice);
+            if read == 0 || to_write.is_empty() {
                 break;
             }
 
-            let to_write = &chunk[..result.written];
             if !opts.escape_backslashes && opts.path_sep == PathSep::Any {
-                write_bytes(writer, to_write)?;
+                writer.write_str(to_write)?;
             } else {
                 let mut ptr = to_write;
-                while let Some(i) = crate::strings::index_of_any(ptr, b"\\/") {
-                    let sep = opts.path_sep.apply(ptr[i]);
-                    write_bytes(writer, &ptr[..i])?;
+                while let Some(i) = crate::strings::index_of_any(ptr.as_bytes(), b"\\/") {
+                    let sep = opts.path_sep.apply(ptr.as_bytes()[i]);
+                    writer.write_str(&ptr[..i])?;
                     writer.write_char(sep as char)?;
                     if opts.escape_backslashes && sep == b'\\' {
                         writer.write_char(sep as char)?;
@@ -557,9 +556,9 @@ pub(crate) fn format_utf16_type_with_path_options(
 
                     ptr = &ptr[i + 1..];
                 }
-                write_bytes(writer, ptr)?;
+                writer.write_str(ptr)?;
             }
-            slice = &slice[result.read..];
+            slice = &slice[read..];
         }
         Ok(())
     })
@@ -590,31 +589,28 @@ impl Display for FormatUTF16<'_> {
 
 pub struct FormatUTF8<'a> {
     pub(crate) buf: &'a [u8],
-    pub(crate) path_fmt_opts: Option<PathFormatOptions>,
+    pub(crate) path_fmt_opts: PathFormatOptions,
 }
 
 impl Display for FormatUTF8<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if let Some(opts) = self.path_fmt_opts {
-            if opts.path_sep == PathSep::Any && !opts.escape_backslashes {
-                return write!(f, "{}", bstr::BStr::new(self.buf));
-            }
-
-            let mut ptr = self.buf;
-            while let Some(i) = crate::strings::index_of_any(ptr, b"\\/") {
-                let sep = opts.path_sep.apply(ptr[i]);
-                write!(f, "{}", bstr::BStr::new(&ptr[..i]))?;
-                f.write_char(sep as char)?;
-                if opts.escape_backslashes && sep == b'\\' {
-                    f.write_char(sep as char)?;
-                }
-                ptr = &ptr[i + 1..];
-            }
-
-            return write!(f, "{}", bstr::BStr::new(ptr));
+        let opts = self.path_fmt_opts;
+        if opts.path_sep == PathSep::Any && !opts.escape_backslashes {
+            return write!(f, "{}", bstr::BStr::new(self.buf));
         }
 
-        write_bytes(f, self.buf)
+        let mut ptr = self.buf;
+        while let Some(i) = crate::strings::index_of_any(ptr, b"\\/") {
+            let sep = opts.path_sep.apply(ptr[i]);
+            write!(f, "{}", bstr::BStr::new(&ptr[..i]))?;
+            f.write_char(sep as char)?;
+            if opts.escape_backslashes && sep == b'\\' {
+                f.write_char(sep as char)?;
+            }
+            ptr = &ptr[i + 1..];
+        }
+
+        write!(f, "{}", bstr::BStr::new(ptr))
     }
 }
 
@@ -663,16 +659,20 @@ pub type FormatOSPath<'a> = FormatUTF8<'a>;
 
 // TYPE_ONLY: bun_paths::OSPathSlice → bun_core (move-in pass).
 pub fn fmt_os_path(buf: crate::OSPathSlice<'_>, options: PathFormatOptions) -> FormatOSPath<'_> {
-    FormatOSPath {
-        buf,
-        path_fmt_opts: Some(options),
+    #[cfg(windows)]
+    {
+        fmt_path_u16(buf, options)
+    }
+    #[cfg(not(windows))]
+    {
+        fmt_path_u8(buf, options)
     }
 }
 
 pub fn fmt_path_u8(path: &[u8], options: PathFormatOptions) -> FormatUTF8<'_> {
     FormatUTF8 {
         buf: path,
-        path_fmt_opts: Some(options),
+        path_fmt_opts: options,
     }
 }
 pub fn fmt_path_u16(path: &[u16], options: PathFormatOptions) -> FormatUTF16<'_> {
@@ -1157,22 +1157,21 @@ pub fn format_latin1(slice_: &[u8], writer: &mut impl fmt::Write) -> fmt::Result
     with_shared_temp_buffer(|chunk| {
         let mut slice = slice_;
 
-        while let Some(i) = crate::strings::first_non_ascii_usize(slice) {
-            if i > 0 {
-                write_bytes(writer, &slice[..i])?;
-                slice = &slice[i..];
+        loop {
+            let (ascii, rest) = strings::split_ascii_prefix(slice);
+            if !ascii.is_empty() {
+                writer.write_str(ascii)?;
             }
-            let take = chunk.len().min(slice.len());
-            let result = strings::copy_latin1_into_utf8(chunk, &slice[..take]);
-            if result.read == 0 || result.written == 0 {
+            if rest.is_empty() {
                 break;
             }
-            write_bytes(writer, &chunk[..result.written])?;
-            slice = &slice[result.read..];
-        }
-
-        if !slice.is_empty() {
-            write_bytes(writer, slice)?; // write the remaining bytes
+            let take = chunk.len().min(rest.len());
+            let (text, read) = strings::copy_latin1_into_str(chunk, &rest[..take]);
+            if read == 0 || text.is_empty() {
+                break;
+            }
+            writer.write_str(text)?;
+            slice = &rest[read..];
         }
         Ok(())
     })
@@ -1225,7 +1224,7 @@ impl Display for URLFormatter<'_> {
             if needs_brackets {
                 write!(f, "[{}]", bstr::BStr::new(hostname))?;
             } else {
-                write_bytes(f, hostname)?;
+                write!(f, "{}", bstr::BStr::new(hostname))?;
             }
         } else {
             f.write_str("localhost")?;
@@ -1303,7 +1302,16 @@ impl Display for FormatValidIdentifier<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         use crate::string::lexer as js_lexer;
 
-        let mut iterator = strings::CodepointIterator::init(self.name);
+        // Width 1 and not ASCII: a failed decode, or a stray byte, which comes as its own value and can pass the tables.
+        let is_stray = |cursor: strings::Cursor| cursor.c >= 0x80 && cursor.width == 1;
+        let write_run = |f: &mut Formatter<'_>, run: &[u8]| {
+            // SAFETY: a run is ASCII and decoded sequences that passed the tables, which hold no surrogate.
+            f.write_str(unsafe { core::str::from_utf8_unchecked(run) })
+        };
+
+        // Cursor counts bytes in a u32: in a longer name it wraps, and a run is no longer the bytes that were decoded.
+        let name = &self.name[..self.name.len().min(u32::MAX as usize)];
+        let mut iterator = strings::CodepointIterator::init(name);
         let mut cursor = strings::Cursor::default();
 
         let mut has_needed_gap = false;
@@ -1315,11 +1323,11 @@ impl Display for FormatValidIdentifier<'_> {
         }
 
         // Common case: no gap necessary. No allocation necessary.
-        needs_gap = !js_lexer::is_identifier_start(cursor.c as u32);
+        needs_gap = is_stray(cursor) || !js_lexer::is_identifier_start(cursor.c as u32);
         if !needs_gap {
             // Are there any non-alphanumeric chars at all?
             while iterator.next(&mut cursor) {
-                if !js_lexer::is_identifier_continue(cursor.c as u32) {
+                if is_stray(cursor) || !js_lexer::is_identifier_continue(cursor.c as u32) {
                     needs_gap = true;
                     start_i = cursor.i as usize;
                     break;
@@ -1330,25 +1338,25 @@ impl Display for FormatValidIdentifier<'_> {
         if needs_gap {
             needs_gap = false;
             if start_i > 0 {
-                write_bytes(f, &self.name[..start_i])?;
+                write_run(f, &name[..start_i])?;
             } else {
                 // the first letter can be a non-identifier start
                 // https://github.com/oven-sh/bun/issues/2946
                 f.write_str("_")?;
             }
-            let slice = &self.name[start_i..];
+            let slice = &name[start_i..];
             iterator = strings::CodepointIterator::init(slice);
             cursor = strings::Cursor::default();
 
             while iterator.next(&mut cursor) {
-                if js_lexer::is_identifier_continue(cursor.c as u32) {
+                if !is_stray(cursor) && js_lexer::is_identifier_continue(cursor.c as u32) {
                     if needs_gap {
                         f.write_str("_")?;
                         needs_gap = false;
                         has_needed_gap = true;
                     }
                     let i = cursor.i as usize;
-                    write_bytes(f, &slice[i..i + cursor.width as usize])?;
+                    write_run(f, &slice[i..i + cursor.width as usize])?;
                 } else if !needs_gap {
                     needs_gap = true;
                     // skip the code point, replace it with a single _
@@ -1365,7 +1373,7 @@ impl Display for FormatValidIdentifier<'_> {
             return Ok(());
         }
 
-        write_bytes(f, self.name)
+        write_run(f, name)
     }
 }
 
@@ -1378,52 +1386,41 @@ impl Display for FormatValidIdentifier<'_> {
 ///   https://github.com/actions/toolkit/issues/193#issuecomment-605394935
 /// - Strips ANSI output as it will appear malformed.
 pub(crate) fn github_action_writer(writer: &mut impl fmt::Write, self_: &[u8]) -> fmt::Result {
+    // Every C0 control ends a run: LF and CR LF become %0A, `ESC [ .. m` and any other are dropped.
+    static NOT_C0_CONTROL: strings::ByteSet =
+        strings::ByteSet::new(core::slice::from_ref(&(b' '..=0xff)));
+
     let mut offset: usize = 0;
-    let end = self_.len() as u32;
-    while (offset as u32) < end {
-        if let Some(i) = crate::strings::index_of_newline_or_non_ascii_or_ansi(self_, offset as u32)
-        {
-            let i = i as usize;
-            let byte = self_[i];
-            if byte > 0x7F {
-                let seq_len = strings::wtf8_byte_sequence_length(byte) as usize;
-                if i + seq_len > end as usize {
-                    // Truncated trailing sequence; emit the pending ASCII and stop
-                    // rather than hand an invalid slice to from_utf8_unchecked.
-                    write_bytes(writer, &self_[offset..i])?;
-                    break;
-                }
-                write_bytes(writer, &self_[offset..i + seq_len])?;
-                offset = i + seq_len;
-                continue;
-            }
-            if i > 0 {
-                write_bytes(writer, &self_[offset..i])?;
-            }
-            let mut n: usize = 1;
-            if byte == b'\n' {
+    let end = self_.len();
+    while offset < end {
+        let i = offset + NOT_C0_CONTROL.short_prefix_len(&self_[offset..]);
+        if i > offset {
+            write!(writer, "{}", bstr::BStr::new(&self_[offset..i]))?;
+        }
+        if i == end {
+            break;
+        }
+        let byte = self_[i];
+        let mut n: usize = 1;
+        if byte == b'\n' {
+            writer.write_str("%0A")?;
+        } else if (i + 1) < end {
+            let next = self_[i + 1];
+            if byte == b'\r' && next == b'\n' {
+                n += 1;
                 writer.write_str("%0A")?;
-            } else if (i + 1) < end as usize {
-                let next = self_[i + 1];
-                if byte == b'\r' && next == b'\n' {
-                    n += 1;
-                    writer.write_str("%0A")?;
-                } else if byte == 0x1b && next == b'[' {
-                    n += 1;
-                    if (i + 2) < end as usize {
-                        let upper = (i + 5).min(end as usize);
-                        let remain = &self_[(i + 2)..upper];
-                        if let Some(j) = crate::strings::index_of_char_usize(remain, b'm') {
-                            n += j + 1;
-                        }
+            } else if byte == 0x1b && next == b'[' {
+                n += 1;
+                if (i + 2) < end {
+                    let upper = (i + 5).min(end);
+                    let remain = &self_[(i + 2)..upper];
+                    if let Some(j) = crate::strings::index_of_char_usize(remain, b'm') {
+                        n += j + 1;
                     }
                 }
             }
-            offset = i + n;
-        } else {
-            write_bytes(writer, &self_[offset..end as usize])?;
-            break;
         }
+        offset = i + n;
     }
     Ok(())
 }
@@ -1466,14 +1463,14 @@ pub(crate) fn github_action_property_writer(
             }
         };
         if i > start {
-            write_bytes(writer, &self_[start..i])?;
+            write!(writer, "{}", bstr::BStr::new(&self_[start..i]))?;
         }
         writer.write_str(replacement)?;
         i += skip;
         start = i;
     }
     if start < self_.len() {
-        write_bytes(writer, &self_[start..])?;
+        write!(writer, "{}", bstr::BStr::new(&self_[start..]))?;
     }
     Ok(())
 }
@@ -1551,7 +1548,8 @@ pub(crate) fn quoted_writer(writer: &mut impl fmt::Write, self_: &[u8]) -> fmt::
         js_printer::write_json_string(self_, writer, strings::Encoding::Utf8)
     } else {
         writer.write_str("\"")?;
-        write_bytes(writer, self_)?;
+        // SAFETY: the check found no byte outside 0x20..=0x7F, so `self_` is ASCII.
+        writer.write_str(unsafe { core::str::from_utf8_unchecked(self_) })?;
         writer.write_str("\"")
     }
 }
@@ -1940,7 +1938,7 @@ impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
                             }
                         }
 
-                        write_bytes(writer, &text[..i])?;
+                        write!(writer, "{}", bstr::BStr::new(&text[..i]))?;
                     }
                 }
                 text = &text[i..];
@@ -2271,7 +2269,7 @@ impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
                             }
                         }
 
-                        write_bytes(writer, &text[..i])?;
+                        writer.write_char('/')?;
                         text = &text[i..];
                     }
                     brace @ (b'}' | b'{') => {
@@ -2990,7 +2988,8 @@ impl<const LOWER: bool, const NIBBLES: usize> HexIntFormatter<LOWER, NIBBLES> {
 impl<const LOWER: bool, const NIBBLES: usize> Display for HexIntFormatter<LOWER, NIBBLES> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let buf = Self::get_out_buf(self.value);
-        write_bytes(f, &buf)
+        // SAFETY: `get_out_buf` fills every byte from the hex alphabet, which is ASCII.
+        f.write_str(unsafe { core::str::from_utf8_unchecked(&buf) })
     }
 }
 
@@ -3101,67 +3100,43 @@ fn format_duration_one_decimal(
     data: FormatDurationData,
     writer: &mut impl fmt::Write,
 ) -> fmt::Result {
-    // worst case: "-XXXyXXwXXdXXhXXmXX.XXXs".len = 24
-    let mut buf = [0u8; 24];
-    let mut pos: usize = 0;
-    macro_rules! push_str {
-        ($s:expr) => {{
-            let s: &[u8] = $s;
-            buf[pos..pos + s.len()].copy_from_slice(s);
-            pos += s.len();
-        }};
-    }
-    macro_rules! push_fmt {
-        ($($arg:tt)*) => {{
-            use std::io::Write;
-            let mut cursor = std::io::Cursor::new(&mut buf[pos..]);
-            write!(cursor, $($arg)*).expect("unreachable");
-            pos += cursor.position() as usize;
-        }};
-    }
-
     if data.negative {
-        push_str!(b"-");
+        writer.write_char('-')?;
     }
 
     let mut ns_remaining = data.ns;
-    const COARSE: [(u64, u8); 5] = [
-        (365 * NS_PER_DAY, b'y'),
-        (NS_PER_WEEK, b'w'),
-        (NS_PER_DAY, b'd'),
-        (NS_PER_HOUR, b'h'),
-        (NS_PER_MIN, b'm'),
+    const COARSE: [(u64, char); 5] = [
+        (365 * NS_PER_DAY, 'y'),
+        (NS_PER_WEEK, 'w'),
+        (NS_PER_DAY, 'd'),
+        (NS_PER_HOUR, 'h'),
+        (NS_PER_MIN, 'm'),
     ];
     for &(unit_ns, sep) in COARSE.iter() {
         if ns_remaining >= unit_ns {
             let units = ns_remaining / unit_ns;
-            push_fmt!("{}", units);
-            push_str!(&[sep]);
+            write!(writer, "{units}{sep}")?;
             ns_remaining -= units * unit_ns;
             if ns_remaining == 0 {
-                return write_bytes(writer, &buf[..pos]);
+                return Ok(());
             }
         }
     }
 
-    const FINE: [(u64, &[u8]); 3] = [(NS_PER_S, b"s"), (NS_PER_MS, b"ms"), (NS_PER_US, b"us")];
+    const FINE: [(u64, &str); 3] = [(NS_PER_S, "s"), (NS_PER_MS, "ms"), (NS_PER_US, "us")];
     for &(unit_ns, sep) in FINE.iter() {
         let kunits = ns_remaining * 1000 / unit_ns;
         if kunits >= 1000 {
-            push_fmt!("{}", kunits / 1000);
+            write!(writer, "{}", kunits / 1000)?;
             let frac = (kunits % 1000) / 100;
             if frac > 0 {
-                let decimal_buf = [b'.', b'0' + u8::try_from(frac).expect("int cast")];
-                push_str!(&decimal_buf);
+                write!(writer, ".{frac}")?;
             }
-            push_str!(sep);
-            return write_bytes(writer, &buf[..pos]);
+            return writer.write_str(sep);
         }
     }
 
-    push_fmt!("{}", ns_remaining);
-    push_str!(b"ns");
-    write_bytes(writer, &buf[..pos])
+    write!(writer, "{ns_remaining}ns")
 }
 
 /// Return a Formatter for number of nanoseconds according to its magnitude:
@@ -3236,12 +3211,12 @@ impl<T: AsRef<[u8]>> Display for FormatSlice<'_, T> {
         if self.slice.is_empty() {
             return Ok(());
         }
-        write_bytes(f, self.slice[0].as_ref())?;
+        write!(f, "{}", bstr::BStr::new(self.slice[0].as_ref()))?;
         for item in &self.slice[1..] {
             if !self.delim.is_empty() {
                 f.write_str(self.delim)?;
             }
-            write_bytes(f, item.as_ref())?;
+            write!(f, "{}", bstr::BStr::new(item.as_ref()))?;
         }
         Ok(())
     }
@@ -3334,7 +3309,8 @@ impl Display for FormatDouble {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut buf = [0u8; 124];
         let slice = Self::dtoa(&mut buf, self.number);
-        write_bytes(f, slice)
+        // SAFETY: `WTF__dtoa` writes ASCII only: digits, `-`, `.`, `e`, `+`, `NaN` and `Infinity`.
+        f.write_str(unsafe { core::str::from_utf8_unchecked(slice) })
     }
 }
 
@@ -3448,7 +3424,7 @@ impl<T: Display> Display for NullableFallback<'_, T> {
         if let Some(value) = &self.value {
             write!(f, "{}", value)
         } else {
-            write_bytes(f, self.null_fallback)
+            write!(f, "{}", bstr::BStr::new(self.null_fallback))
         }
     }
 }
@@ -3588,9 +3564,9 @@ impl Display for NodeNumber {
             digits.len()
         };
         f.write_str(&digits[..ungrouped])?;
-        for group in digits.as_bytes()[ungrouped..].chunks(3) {
+        for start in (ungrouped..digits.len()).step_by(3) {
             f.write_char('_')?;
-            write_bytes(f, group)?;
+            f.write_str(&digits[start..digits.len().min(start + 3)])?;
         }
         Ok(())
     }
@@ -3632,7 +3608,7 @@ impl<T: OutOfRangeValue> Display for NewOutOfRangeFormatter<'_, T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if !self.field_name.is_empty() {
             f.write_str("The value of \"")?;
-            write_bytes(f, self.field_name)?;
+            write!(f, "{}", bstr::BStr::new(self.field_name))?;
             f.write_str("\" is out of range. It must be ")?;
         } else {
             if cfg!(debug_assertions) {
@@ -3652,7 +3628,7 @@ impl<T: OutOfRangeValue> Display for NewOutOfRangeFormatter<'_, T> {
         } else if max != i64::MAX {
             write!(f, "<= {}.", max)?;
         } else if !msg.is_empty() {
-            write_bytes(f, msg)?;
+            write!(f, "{}", bstr::BStr::new(msg))?;
             f.write_char('.')?;
         } else {
             f.write_str("within the range of values for type ")?;
@@ -3720,7 +3696,9 @@ impl Display for TruncatedHash32 {
 }
 
 fn truncated_hash32_impl(int: u64, writer: &mut impl fmt::Write) -> fmt::Result {
-    write_bytes(writer, &truncated_hash32_bytes(int))
+    let buf = truncated_hash32_bytes(int);
+    // SAFETY: `truncated_hash32_bytes` picks every byte from its ASCII alphabet.
+    writer.write_str(unsafe { core::str::from_utf8_unchecked(&buf) })
 }
 
 /// Const-fn core of [`truncated_hash32`] / [`TruncatedHash32`]: the 8-byte
@@ -3826,19 +3804,15 @@ impl ContentHash {
 
 impl Display for ContentHash {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_bytes(f, &self.bytes()[..self.len()])
+        let buf = self.bytes();
+        // SAFETY: `bytes` picks every byte from its ASCII alphabet.
+        f.write_str(unsafe { core::str::from_utf8_unchecked(&buf[..self.len()]) })
     }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
 // Internal helpers
 // ───────────────────────────────────────────────────────────────────────────
-
-#[inline]
-fn write_bytes(w: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
-    // SAFETY: see `s()` above — callers feed valid ASCII/UTF-8.
-    w.write_str(unsafe { core::str::from_utf8_unchecked(bytes) })
-}
 
 #[inline]
 fn splat_byte_all(w: &mut impl fmt::Write, byte: u8, count: usize) -> fmt::Result {
