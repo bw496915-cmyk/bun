@@ -6077,11 +6077,11 @@ describe.concurrent("bytes that are not valid UTF-8 are not read as U+FFFD", () 
     };
   }
 
-  async function install(files: Record<string, string | Buffer>, ...args: string[]) {
+  async function run(cmd: string[], files: Record<string, string | Buffer>) {
     using dir = tempDir("npmrc-not-utf8", { "home/.keep": "", ...files });
     const home = join(String(dir), "home");
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "install", ...args],
+      cmd,
       cwd: String(dir),
       env: {
         ...env,
@@ -6097,6 +6097,8 @@ describe.concurrent("bytes that are not valid UTF-8 are not read as U+FFFD", () 
     const [stderr, exitCode] = await Promise.all([proc.stderr.bytes(), proc.exited]);
     return { stderr: Buffer.from(stderr).toString("latin1"), exitCode };
   }
+  const install = (files: Record<string, string | Buffer>, ...args: string[]) =>
+    run([bunExe(), "install", ...args], files);
 
   test("a tarball URL is requested as written", async () => {
     using server = rawServer();
@@ -6168,6 +6170,57 @@ describe.concurrent("bytes that are not valid UTF-8 are not read as U+FFFD", () 
     expect(server.requests).toEqual([]);
     expect(stderr).toContain(`error: Failed to join registry "http://${server.host}/reg/" and package "n-`);
     expect(exitCode).toBe(1);
+  });
+
+  // Such a name is refused where the manifest URL is joined. bun.lock needs no manifest and takes any safe folder name.
+  test("a name in bun.lock with an empty registry field: the tarball URL is built from the registry URL", async () => {
+    using server = rawServer();
+    const { exitCode } = await install({
+      "package.json": packageJson(`"n-`, bad, `":"1.0.0"`),
+      "bun.lock": bytes(
+        `{"lockfileVersion":1,"workspaces":{"":{"name":"app","dependencies":{"n-`,
+        bad,
+        `":"1.0.0"}}},"packages":{"n-`,
+        bad,
+        `":["n-`,
+        bad,
+        `@1.0.0","",{},""]}}`,
+      ),
+      ".npmrc": `registry=http://${server.host}/reg/\n`,
+    });
+    expect(server.requests.map(request => request.line)).toEqual([
+      "GET /reg/n-\x82A\x9bA/-/n-\x82A\x9bA-1.0.0.tgz HTTP/1.1",
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  // A JavaScript string cannot hold these bytes, so the shell writes the argument. Windows passes arguments as UTF-16.
+  test.skipIf(isWindows)("bun pm view appends such a name to the registry URL as written", async () => {
+    using server = rawServer();
+    const { exitCode } = await run(["sh", "-c", `exec "$0" pm view "$(printf 'n-\\202A\\233A')"`, bunExe()], {
+      "package.json": packageJson(),
+      ".npmrc": `registry=http://${server.host}/reg/\n`,
+    });
+    expect(server.requests.map(request => request.line)).toEqual(["GET /reg/n-\x82A\x9bA HTTP/1.1"]);
+    expect(exitCode).toBe(1);
+  });
+
+  // A signed port is refused by the WHATWG parser and read by Bun's, so this registry URL is kept as .npmrc spells it.
+  test.each([
+    ["pm view pkg", "", "GET /reg-\x82A\x9bA/pkg HTTP/1.1", 1],
+    ["pm diff pkg@1.0.0 pkg@1.0.1", "", "GET /reg-\x82A\x9bA/pkg HTTP/1.1", 1],
+    // An empty answer is a 404. This one says that the version exists, so bun publish uploads nothing.
+    ["publish --tolerate-republish", `{"versions":{"1.0.0":{}}}`, "GET /reg-\x82A\x9bA/app HTTP/1.1", 0],
+  ])("bun %s appends the name to a registry URL that is kept as written", async (command, answer, line, code) => {
+    using server = rawServer({ manifest: () => bytes(answer) });
+    const registry = bytes(`//${server.host.replace(":", ":+")}/reg-`, bad, `/`);
+    const { exitCode } = await run([bunExe(), ...command.split(" ")], {
+      "package.json": packageJson(),
+      // bun publish refuses to run without a credential.
+      ".npmrc": bytes(`registry=http:`, registry, `\n`, registry, `:_authToken=token\n`),
+    });
+    expect(server.requests.map(request => request.line)).toEqual([line]);
+    expect(exitCode).toBe(code);
   });
 
   // The one case in which the URL is built at request time, from the registry URL and the name, and is not parsed again.
